@@ -23,6 +23,7 @@ logging.basicConfig(level=logging.INFO)
 class QuizStates(StatesGroup):
     choosing_lang = State()
     choosing_ruleset = State()
+    choosing_kind = State()
     choosing_mode = State()
     choosing_topic = State()
     in_progress = State()   # вопрос показан, ждём ответ
@@ -39,6 +40,13 @@ RULESETS = {
     "Kazakhstan":          {"ru": "Правила Республики Казахстан", "en": "Republic of Kazakhstan rules"},
     "ITTF Handbook":       {"ru": "ITTF Handbook",                "en": "ITTF Handbook"},
     "ITTF Advanced Rules": {"ru": "ITTF Advanced Rules",          "en": "ITTF Advanced Rules"},
+}
+
+# Части теста (поле "kind" в вопросах). Меню части показывается, только если в выбранном
+# наборе правил есть вопросы больше чем одного вида; иначе шаг пропускается.
+KINDS = {
+    "rules":     {"ru": "📖 Основные правила",      "en": "📖 Core rules"},
+    "situation": {"ru": "🎯 Игровые ситуации",      "en": "🎯 Game situations"},
 }
 
 # Темы (поле "topic" в вопросах). Ключи — короткий ASCII (лимит callback_data 64 байта).
@@ -58,6 +66,7 @@ TOPICS = {
 TXT = {
     "choose_lang":    {"ru": "Выберите язык теста / Choose language:", "en": "Выберите язык теста / Choose language:"},
     "choose_ruleset": {"ru": "Выберите набор правил:", "en": "Choose a rule set:"},
+    "choose_kind":    {"ru": "Выберите часть теста:", "en": "Choose a part of the test:"},
     "choose_mode":    {"ru": "Выберите тип теста:", "en": "Choose test type:"},
     "choose_topic":   {"ru": "Выберите тему:", "en": "Choose a topic:"},
     "general":        {"ru": "🎲 Общий тест", "en": "🎲 General test"},
@@ -142,18 +151,33 @@ def available_rulesets(lang):
     present = {q.get("ruleset", DEFAULT_RULESET) for q in QUESTIONS[lang]}
     return [k for k in RULESETS if k in present]
 
-def topic_counts(lang, ruleset):
-    """{topic: количество вопросов} для набора правил."""
+def _select(lang, ruleset, kind=None, topic=None):
+    return [q for q in QUESTIONS[lang]
+            if q.get("ruleset", DEFAULT_RULESET) == ruleset
+            and (kind is None or q.get("kind") == kind)
+            and (topic is None or q.get("topic") == topic)]
+
+def kind_counts(lang, ruleset):
+    """{kind: количество вопросов} для набора правил (только известные виды)."""
     counts = {}
-    for q in QUESTIONS[lang]:
-        if q.get("ruleset", DEFAULT_RULESET) == ruleset and q.get("topic") in TOPICS:
+    for q in _select(lang, ruleset):
+        if q.get("kind") in KINDS:
+            counts[q["kind"]] = counts.get(q["kind"], 0) + 1
+    return {k: counts[k] for k in KINDS if k in counts}
+
+def available_kinds(lang, ruleset):
+    return list(kind_counts(lang, ruleset))
+
+def topic_counts(lang, ruleset, kind=None):
+    """{topic: количество вопросов} для набора правил (и части теста, если задана)."""
+    counts = {}
+    for q in _select(lang, ruleset, kind):
+        if q.get("topic") in TOPICS:
             counts[q["topic"]] = counts.get(q["topic"], 0) + 1
     return {k: counts[k] for k in TOPICS if k in counts}
 
-def build_pool(lang, ruleset, topic=None, n=QUESTIONS_PER_TEST):
-    pool = [q for q in QUESTIONS[lang]
-            if q.get("ruleset", DEFAULT_RULESET) == ruleset
-            and (topic is None or q.get("topic") == topic)]
+def build_pool(lang, ruleset, topic=None, kind=None, n=QUESTIONS_PER_TEST):
+    pool = _select(lang, ruleset, kind, topic)
     if topic is not None:
         return random.sample(pool, min(len(pool), n))
 
@@ -204,14 +228,29 @@ async def show_ruleset_menu(message: types.Message, state: FSMContext):
     await message.edit_text(t("choose_ruleset", lang), reply_markup=builder.as_markup())
     await state.set_state(QuizStates.choosing_ruleset)
 
+async def show_kind_menu(message: types.Message, state: FSMContext):
+    data = await state.get_data()
+    lang = data["lang"]
+    builder = InlineKeyboardBuilder()
+    for key, cnt in kind_counts(lang, data["ruleset"]).items():
+        builder.row(types.InlineKeyboardButton(
+            text=f"{KINDS[key][lang]} ({cnt})", callback_data=f"kind_{key}"))
+    builder.row(types.InlineKeyboardButton(text=t("back", lang), callback_data="back_ruleset"))
+    title = f"{RULESETS[data['ruleset']][lang]}\n\n{t('choose_kind', lang)}"
+    await message.edit_text(title, reply_markup=builder.as_markup())
+    await state.set_state(QuizStates.choosing_kind)
+
 async def show_mode_menu(message: types.Message, state: FSMContext):
     data = await state.get_data()
     lang = data["lang"]
     builder = InlineKeyboardBuilder()
     builder.row(types.InlineKeyboardButton(text=t("general", lang), callback_data="mode_general"))
     builder.row(types.InlineKeyboardButton(text=t("by_topic", lang), callback_data="mode_topic"))
-    builder.row(types.InlineKeyboardButton(text=t("back", lang), callback_data="back_ruleset"))
-    title = f"{RULESETS[data['ruleset']][lang]}\n\n{t('choose_mode', lang)}"
+    builder.row(types.InlineKeyboardButton(text=t("back", lang), callback_data="back_kind"))
+    scope = RULESETS[data['ruleset']][lang]
+    if data.get("kind"):
+        scope += f" · {KINDS[data['kind']][lang]}"
+    title = f"{scope}\n\n{t('choose_mode', lang)}"
     await message.edit_text(title, reply_markup=builder.as_markup())
     await state.set_state(QuizStates.choosing_mode)
 
@@ -219,7 +258,7 @@ async def show_topic_menu(message: types.Message, state: FSMContext):
     data = await state.get_data()
     lang = data["lang"]
     builder = InlineKeyboardBuilder()
-    for key, cnt in topic_counts(lang, data["ruleset"]).items():
+    for key, cnt in topic_counts(lang, data["ruleset"], data.get("kind")).items():
         builder.row(types.InlineKeyboardButton(
             text=f"{TOPICS[key][lang]} ({cnt})", callback_data=f"topic_{key}"))
     builder.row(types.InlineKeyboardButton(text=t("back", lang), callback_data="back_mode"))
@@ -232,13 +271,22 @@ async def after_lang(message: types.Message, state: FSMContext):
     rulesets = available_rulesets(lang)
     if len(rulesets) == 1:
         await state.update_data(ruleset=rulesets[0])
-        await show_mode_menu(message, state)
+        await after_ruleset(message, state)
     else:
         await show_ruleset_menu(message, state)
 
+async def after_ruleset(message: types.Message, state: FSMContext):
+    """После выбора набора правил: если видов вопросов меньше двух — пропускаем меню части."""
+    data = await state.get_data()
+    await state.update_data(kind=None, mode=None, topic=None)
+    if len(available_kinds(data["lang"], data["ruleset"])) > 1:
+        await show_kind_menu(message, state)
+    else:
+        await show_mode_menu(message, state)
+
 async def start_quiz(message: types.Message, state: FSMContext):
     data = await state.get_data()
-    pool = build_pool(data["lang"], data["ruleset"], data.get("topic"))
+    pool = build_pool(data["lang"], data["ruleset"], data.get("topic"), data.get("kind"))
     if not pool:
         await message.edit_text(t("no_questions", data["lang"]))
         return
@@ -288,7 +336,7 @@ async def select_lang(callback: types.CallbackQuery, state: FSMContext):
         await callback.answer(t("no_questions", "ru"), show_alert=True)
         return
     welcome = (await state.get_data()).get("show_welcome")
-    await state.update_data(lang=lang, ruleset=None, mode=None, topic=None, show_welcome=False)
+    await state.update_data(lang=lang, ruleset=None, kind=None, mode=None, topic=None, show_welcome=False)
     await callback.answer()
     if welcome:
         await show_welcome(callback.message, state)
@@ -303,6 +351,17 @@ async def select_ruleset(callback: types.CallbackQuery, state: FSMContext):
         await callback.answer(t("no_questions", lang), show_alert=True)
         return
     await state.update_data(ruleset=key)
+    await callback.answer()
+    await after_ruleset(callback.message, state)
+
+@dp.callback_query(F.data.startswith("kind_"), QuizStates.choosing_kind)
+async def select_kind(callback: types.CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    key = callback.data[len("kind_"):]
+    if key not in available_kinds(data["lang"], data["ruleset"]):
+        await callback.answer(t("no_questions", data["lang"]), show_alert=True)
+        return
+    await state.update_data(kind=key, mode=None, topic=None)
     await callback.answer()
     await show_mode_menu(callback.message, state)
 
@@ -322,7 +381,7 @@ async def select_topic_mode(callback: types.CallbackQuery, state: FSMContext):
 async def select_topic(callback: types.CallbackQuery, state: FSMContext):
     data = await state.get_data()
     key = callback.data[len("topic_"):]
-    if key not in topic_counts(data["lang"], data["ruleset"]):
+    if key not in topic_counts(data["lang"], data["ruleset"], data.get("kind")):
         await callback.answer(t("no_questions", data["lang"]), show_alert=True)
         return
     await state.update_data(topic=key)
@@ -342,6 +401,16 @@ async def back_to_ruleset(callback: types.CallbackQuery, state: FSMContext):
         await show_lang_menu(callback.message, state)
     else:
         await show_ruleset_menu(callback.message, state)
+
+@dp.callback_query(F.data == "back_kind")
+async def back_to_kind(callback: types.CallbackQuery, state: FSMContext):
+    """Назад из меню типа теста: к меню части (если оно было) или к набору правил."""
+    data = await state.get_data()
+    if len(available_kinds(data["lang"], data["ruleset"])) > 1:
+        await callback.answer()
+        await show_kind_menu(callback.message, state)
+    else:
+        await back_to_ruleset(callback, state)
 
 @dp.callback_query(F.data == "back_mode")
 async def back_to_mode(callback: types.CallbackQuery, state: FSMContext):
@@ -388,9 +457,12 @@ async def send_question(message: types.Message, state: FSMContext):
         builder.adjust(2) # Кнопки по 2 в ряд (A B / C D)
 
         header = "Вопрос" if lang == "ru" else "Question"
-        scope = RULESETS[data['ruleset']][lang]
+        parts = [RULESETS[data['ruleset']][lang]]
+        if data.get('kind'):
+            parts.append(KINDS[data['kind']][lang])
         if data.get('topic'):
-            scope += f" · {TOPICS[data['topic']][lang]}"
+            parts.append(TOPICS[data['topic']][lang])
+        scope = " · ".join(parts)
         text = f"_{scope}_\n❓ **{header} {q_idx + 1}/{len(questions)}**\n\n{question['text']}\n\n{options_text}"
 
         await message.edit_text(text, reply_markup=builder.as_markup(), parse_mode="Markdown")
